@@ -1,0 +1,104 @@
+name: Import source and publish APK
+
+on:
+  push:
+    paths:
+      - ".trigger"
+      - ".github/workflows/publish.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-v1
+  cancel-in-progress: false
+
+jobs:
+  import-source:
+    runs-on: ubuntu-latest
+    outputs:
+      imported: ${{ steps.imp.outputs.imported }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Import full source archive when present
+        id: imp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -f .bootstrap-done ]; then
+            echo "imported=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! gh release download v1.0.0 --pattern triangle-edits-source.tar.gz --dir /tmp/boot; then
+            echo "Source archive not published yet; nothing to import."
+            echo "imported=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tar -xzf /tmp/boot/triangle-edits-source.tar.gz -C .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Archive contents already match the repository."
+          else
+            git commit -m "Add full application source and offline stock asset pack"
+            git push origin HEAD:main
+          fi
+          echo "imported=true" >> "$GITHUB_OUTPUT"
+      - name: Remove bootstrap archive from the release
+        if: steps.imp.outputs.imported == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release delete-asset v1.0.0 triangle-edits-source.tar.gz -y || true
+
+  build-apk:
+    needs: import-source
+    if: needs.import-source.outputs.imported == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Prepare Android SDK
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+      - name: Export graph test with real FFmpeg
+        env:
+          TRIANGLE_FFMPEG: /usr/bin/ffmpeg
+        run: gradle :app:testDebugUnitTest --no-daemon --console=plain
+      - name: Build signed release APK
+        run: |
+          PASSWORD="$(openssl rand -base64 24)"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/release.keystore" -storetype PKCS12 \
+            -alias triangle -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PASSWORD" -keypass "$PASSWORD" \
+            -dname "CN=Triangle Edits, OU=Creator Studio, O=Triangle Edits, L=Local, ST=Local, C=US"
+          export RELEASE_STORE_FILE="$RUNNER_TEMP/release.keystore"
+          export RELEASE_STORE_PASSWORD="$PASSWORD"
+          export RELEASE_KEY_ALIAS="triangle"
+          export RELEASE_KEY_PASSWORD="$PASSWORD"
+          gradle :app:assembleRelease --no-daemon --console=plain
+          cp app/build/outputs/apk/release/app-release.apk TriangleEdits-v1.0.0.apk
+          sha256sum TriangleEdits-v1.0.0.apk > TriangleEdits-v1.0.0.apk.sha256
+          ls -lh TriangleEdits-v1.0.0.apk
+      - name: Upload APK to the v1.0.0 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload v1.0.0 TriangleEdits-v1.0.0.apk TriangleEdits-v1.0.0.apk.sha256 --clobber
+          gh release view v1.0.0 --json assets --jq '.assets[] | "\(.name) \(.size) bytes \(.url)"'
